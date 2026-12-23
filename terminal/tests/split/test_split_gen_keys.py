@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed", "keep", "ckpt", "pin",
             "pcie_frac", "spec_min_p", "pipe", "aux_cpus", "cvec", "img_keys"}
 # keys the server does not send to a split engine: pen_from is dropped (StrataEngine.pen_from_key), logprobs / allowed / logit_bias are refused with a 400 first
-# (refuse_for_split, logit_bias.validate_request)
+# (refuse_for_split, logit_bias.validate_request), and salt (cache_salt) too: a split engine does not say INFO cache_salt=1 (check_cache_salt)
 DROPPED = {"pen_from", "loop_passes", "loop_cd_omega", "loop_cd_thinking"}   # the loop keys: StrataEngine.sampling_keys(split=True) leaves them out (the split engine has no loop)
-REFUSED = {"logprobs", "allowed", "logit_bias"}
+REFUSED = {"logprobs", "allowed", "logit_bias", "salt"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
 # single-card engine (src/program/generate.cpp prints "READY <ctx> stop hold holdb"); the split engine says "READY <ctx> stop" (sfnx.cpp), so it is never sent it, and

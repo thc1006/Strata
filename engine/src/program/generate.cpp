@@ -18498,7 +18498,7 @@ int main(int argc, char** argv) {
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
-        bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        strata::core::ReuseKey cvec_cached = true;   // the control vector's state and the cache salt the live session and the checkpoints were read with
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key_cached = strata::kernels::loop_cache_key(
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
@@ -18894,7 +18894,7 @@ int main(int argc, char** argv) {
         // superseded) is eligible for re-persistence instead of being permanently suppressed.
         std::unordered_map<uint64_t, uint64_t> spill_done;
         std::unordered_set<uint64_t> spill_failed;
-        auto spill_key_of = [](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec,
+        auto spill_key_of = [](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, strata::core::ReuseKey cvec,
                                uint64_t loop_key) -> uint64_t {
             uint64_t h = 1469598103934665603ull;
             auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
@@ -18902,7 +18902,7 @@ int main(int argc, char** argv) {
             mix((uint64_t) ids.size());
             for (const ImgKey& k : imgs) { mix((uint64_t) k.start); mix(k.hash); }
             mix((uint64_t) imgs.size());
-            mix(cvec ? 1ull : 0ull);
+            mix(cvec.packed());                     // (without a salt: 0 / 1, as the flag was)
             mix(loop_key);
             return h;
         };
@@ -19013,7 +19013,7 @@ int main(int argc, char** argv) {
             const std::vector<int32_t>& ids;
             const std::vector<ImgKey>& imgs;
             std::vector<ConvCheckpoint>& checks;          ///< moved apart into stage parts for the capture, put back after
-            bool cvec;
+            strata::core::ReuseKey cvec;
 #ifdef STRATA_WITH_LOOP
             uint64_t loop_key;
 #endif
@@ -21855,6 +21855,7 @@ int main(int argc, char** argv) {
                         strata::prefill::Prefill::pipe_setting(),
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
+                                       " cache_salt=1"   // salt= is a GEN / BGEN key of this engine
                                        " batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
@@ -22536,7 +22537,7 @@ int main(int argc, char** argv) {
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
-            bool cvec = true;              ///< the control vector setting `ids` were read with
+            strata::core::ReuseKey cvec = true;   ///< the control vector setting and the cache salt `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -22929,7 +22930,8 @@ int main(int argc, char** argv) {
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
         // streams are shared), so their own admissions find the prompt in the slot and read nothing.  BCOK <slot> <tokens>
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
-        struct CoReq { int slot = -1; std::vector<int64_t> ids; };
+        // BCO <slot> salt=<hex> <ids>: the waiting request's own salt, which the slot keeps whichever BGEN reads it.
+        struct CoReq { int slot = -1; std::vector<int64_t> ids; uint64_t salt = 0; };
         std::vector<CoReq> co_pending, co_set;
         // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
         // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
@@ -26835,10 +26837,16 @@ int main(int argc, char** argv) {
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                 continue;
             }
-            if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
+            if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> [salt=<hex>] <id,id,...>: kept for the next BGEN
                 CoReq cr;
                 char* e1 = nullptr;
                 cr.slot = (int) std::strtol(line.c_str() + 4, &e1, 10);
+                if (std::strncmp(e1, " salt=", 6) == 0) {
+                    const char* v = e1 + 6;
+                    const size_t n = std::strcspn(v, " ");
+                    if (!strata::core::parse_cache_salt(std::string(v, n).c_str(), cr.salt)) continue;   // (no co-read: its own admission reads it)
+                    e1 += 6 + n;
+                }
                 for (const char* q = e1; q != nullptr && *q != '\0';) {
                     while (*q == ' ' || *q == ',') ++q;
                     if (*q == '\0') break;
@@ -27295,6 +27303,8 @@ int main(int argc, char** argv) {
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            uint64_t req_salt = 0;       // salt=<hex>: only states read under the same salt are continued from (reuse_key.hpp; absent: none)
+            bool req_salt_bad = false;
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
             //   loop_passes=N: 1 (stock 48-layer bypass) or the loaded --loop-passes N
@@ -27360,6 +27370,7 @@ int main(int argc, char** argv) {
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "salt") req_salt_bad = !strata::core::parse_cache_salt(tok.c_str() + eq + 1, req_salt);
 #ifdef STRATA_WITH_LOOP
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
@@ -27445,6 +27456,10 @@ int main(int argc, char** argv) {
 #endif
             if (reference_slots && req_pcie_frac != 1.0) {
                 std::printf("ERR reference placement requires pcie_frac=1\n");
+                continue;
+            }
+            if (req_salt_bad) {   // never read as "no salt": that request would share with every other one without a salt
+                std::printf("ERR salt: expected 1 to 16 hex digits, not zero and below 2^63\n");
                 continue;
             }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
@@ -27667,7 +27682,7 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const strata::core::ReuseKey want_cvec(strata::kernels::cvec().loaded() ? req_cvec != 0 : true, req_salt);
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
@@ -27968,7 +27983,8 @@ int main(int argc, char** argv) {
                 if (slot_source == b) {
                     rd_ck = slot_ck;
                     rd_from = slot_tokens;
-                } else if (slot_source < 0 && lent_slot == b && !from_live && !bs[(size_t) b].active && bs[(size_t) b].cached) {
+                } else if (slot_source < 0 && lent_slot == b && !from_live && !bs[(size_t) b].active && bs[(size_t) b].cached &&
+                           bs[(size_t) b].cvec == want_cvec) {
                     // (the main sessions still hold this conversation and would restore the slot's checkpoint there)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks)
                         if ((int64_t) c.ids.size() == resume && starts_with(c.ids, c.imgs)) {
@@ -28030,7 +28046,7 @@ int main(int argc, char** argv) {
                     }
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
-                    const bool held_cvec = sl.cvec;
+                    const strata::core::ReuseKey held_cvec = sl.cvec;
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
@@ -28985,6 +29001,7 @@ int main(int argc, char** argv) {
                                                  "%zu checkpoint(s))\n", slot_source, chain_before, checks.size());
                     }
                     live_imgs.clear();
+                    cvec_cached = bs[(size_t) slot_source].cvec;   // (the slot's, which is this request's: else the chain copied back is cleared below)
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -29076,6 +29093,7 @@ int main(int argc, char** argv) {
                     if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                if (donor->cvec != cvec_cached) conversations.take_reuse();   // (the retained K/V is of the other salt's conversation)
                 cvec_cached = donor->cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = donor->loop_key;
@@ -29207,12 +29225,13 @@ int main(int argc, char** argv) {
 #endif
                 live_ok = false;
                 checks.clear();
+                conversations.take_reuse();   // (the retained K/V is of the other salt's conversation)
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = want_loop_key;
 #endif
             }
-            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec.cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -30759,7 +30778,7 @@ int main(int argc, char** argv) {
                         sl.co_pending = true;
                         sl.co_until_window = co_windows + 256;
                         sl.co_until_time = Clock::now() + std::chrono::seconds(5);
-                        sl.cvec = want_cvec;
+                        sl.cvec = strata::core::ReuseKey(want_cvec.cvec, c->salt);
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);

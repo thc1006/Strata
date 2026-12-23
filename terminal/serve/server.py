@@ -977,6 +977,12 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def slot_salt_of(engine, b: int) -> int:
+    """The cache_salt_id batch slot b's held tokens were read with (0: none)."""
+    salts = getattr(engine, "slot_salt", None)
+    return salts[b] if salts else 0
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1302,6 +1308,7 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.slot_salt: list[int] = [0] * self.batch     # the cache_salt_id slot_held[b] was read with
         # Inkling-2-Mini: the prompt of the request a slot ran last (valid while slot_held[b] is not empty).  Its engine resumes the
         # next turn at the end of that prompt (the prompt-end checkpoint), not only from the whole held stream: the reply it
         # decoded (hidden thinking, a call's own spacing) is never sent back token for token (#6733)
@@ -1722,6 +1729,27 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
+    def cache_salt_id(sampling: dict | None) -> int:
+        """`"cache_salt"`: an opaque string; only cached state read under the same one is reused for this request (as vLLM's
+        field of that name).  -> the engine's 63-bit `salt=` value, 0 when the request names none (such requests share
+        among themselves, as before, and with no salted one).  Hashed: the string never reaches the engine or its log."""
+        value = (sampling or {}).get("cache_salt")
+        if value is None:
+            return 0
+        if not isinstance(value, str) or not value:
+            raise ValueError("cache_salt: a non-empty string")
+        digest = hashlib.sha256(b"strata/cache-salt/v1|" + value.encode("utf-8", "surrogatepass")).digest()
+        return int.from_bytes(digest[:8], "big") & ((1 << 63) - 1) or 1
+
+    def check_cache_salt(self, sampling: dict | None) -> int:
+        """cache_salt_id, refused by an engine that would ignore the key: the caller asked for isolation, so sharing
+        silently is not an answer."""
+        salt = self.cache_salt_id(sampling)
+        if salt and not (getattr(self, "info", None) or {}).get("cache_salt"):
+            raise ValueError("cache_salt: this engine does not isolate its prompt cache (no INFO cache_salt=1)")
+        return salt
+
+    @staticmethod
     def _penalty_keys(sampling: dict) -> str:
         keys = ""
         rp = sampling.get("repetition_penalty")
@@ -1885,6 +1913,9 @@ class StrataEngine:
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
+        salt = StrataEngine.cache_salt_id(sampling)
+        if salt:
+            keys += f" salt={salt:016x}"
         # Looped-core per-request overrides (opt-in; absent = engine start-up defaults).
         # Unknown GEN keys are ignored by older engines, but NOT by the all-cards split engine (sFNX): its parse_gen ends the request with "GEN: unknown key", so the loop
         # keys are not sent to it (it has no loop: a request's loop_passes=1, the only value an engine without --loop-adapter accepts, is already what it runs).
@@ -2393,7 +2424,7 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _coalesce(self, cancel, lead_prompt, salt: int = 0):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
@@ -2403,7 +2434,7 @@ class StrataEngine:
 
         def _best_prefix(prompt: list[int]) -> int:
             agreed: dict = {}
-            return max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch)), default=0)
+            return max((self._slot_prefix(b, prompt, agreed, salt) for b in range(self.batch)), default=0)
 
         if cold_only:
             if len(lead_prompt) < 2048:
@@ -2441,24 +2472,27 @@ class StrataEngine:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
+                if getattr(rq, "_strata_cache_salt", 0) != salt:     # (this request's burst only: one salt per read)
+                    continue
                 if cold_only:
                     if len(prompt) < 2048:
                         continue
                     f_prefix = _best_prefix(prompt)
                     if f_prefix >= 512 or len(prompt) - f_prefix < 2048:
                         continue
-                slot = self.pick_slot(prompt)
+                slot = self.pick_slot(prompt, salt=salt)
                 if slot is None:
                     break
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
-                self.slot_held[slot] = []
+                self.slot_held[slot], self.slot_salt[slot] = [], salt
                 rq._strata_preslot = slot
                 rq._strata_co = True
                 total += len(prompt)
                 picked.append((slot, prompt))
+        key = f"salt={salt:016x} " if salt else ""
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._send(f"BCO {slot} {key}{','.join(str(int(t)) for t in prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2524,14 +2558,14 @@ class StrataEngine:
             return sum(1 for b in range(self.batch)
                        if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
 
-    def _turn_in_slot(self, prompt: list[int]) -> bool:
+    def _turn_in_slot(self, prompt: list[int], salt: int = 0) -> bool:
         """This prompt is the next turn of a conversation a free slot holds, and several conversations are going on:
         it is read in that slot (slot_read) instead of on the solo path."""
         if not self.slot_read or not self._several_chats():
             return False
         with self.slot_cv:
             agreed = {}
-            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
+            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed, salt) >= self.SLOT_PREFIX_MIN
                        for b in range(self.batch))
 
     INKLING_ROUTE_MIN = 32       # a held prefix shorter than this does not decide the slot
@@ -2564,7 +2598,7 @@ class StrataEngine:
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
-    def _inkling_route(self, prompt: list[int]) -> int:
+    def _inkling_route(self, prompt: list[int], salt: int = 0) -> int:
         """Inkling-2-Mini with several slots, nothing else running: where this prompt goes.  0 is the solo path (GEN: slot 0, where
         the drafter works); another number is the slot BGEN reads it in (no drafts there).  The engine keeps one conversation per slot
         and a request that does not continue it wipes it, so (#6733, the reports of LobeHub / Hermes titles, mstrent's table):
@@ -2574,7 +2608,7 @@ class StrataEngine:
         - everything else takes slot 0 as before."""
         with self.slot_cv:
             agreed = {}
-            held = [0 if self.slot_busy[b] else self._slot_prefix(b, prompt, agreed) for b in range(self.batch)]
+            held = [0 if self.slot_busy[b] else self._slot_prefix(b, prompt, agreed, salt) for b in range(self.batch)]
             best = max(range(self.batch), key=lambda b: (held[b], b == 0))
             if os.environ.get("STRATA_DEBUG"):
                 print(f"[strata] route: prompt {len(prompt)} tokens, slots held {[len(x) for x in self.slot_held]}, busy {self.slot_busy}, "
@@ -2609,6 +2643,7 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
+        salt = cancel._strata_cache_salt = self.cache_salt_id(sampling)
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
@@ -2699,18 +2734,18 @@ class StrataEngine:
                         yield None
                     solo = True
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
-                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt, salt) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt, salt))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
-                                and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
+                                and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}, salt) < self.INKLING_ROUTE_MIN):
                             self._side_note_said = True     # once per server run
                             print(f"[strata] a side request ({len(prompt)} tokens) replaced the cached chat ({len(self.slot_held[0])} tokens); "
                                   "--parallel 2 keeps it", flush=True)
-                        self.slot_held[0] = []              # the solo path is slot 0 of this engine: the read overwrites what it held
+                        self.slot_held[0], self.slot_salt[0] = [], salt     # the solo path is slot 0 of this engine: the read overwrites what it held
                         self.slot_used[0] = time.time()     # (#7226: the solo path used slot 0 now: the least-recently-used choice and the keep window read it)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
@@ -2741,7 +2776,7 @@ class StrataEngine:
                         if (self._supports_byield() and reserved is None and not out and not embeddings
                                 and yields < self.YIELDS_MAX and self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, salt=salt)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
@@ -2808,7 +2843,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, salt=salt)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2830,7 +2865,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, salt=salt) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2841,7 +2876,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, salt=salt) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2856,7 +2891,7 @@ class StrataEngine:
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         yielded_read = min(len(prompt), self._yielded[1])
                         slot_read_so_far = max(slot_read_so_far, yielded_read)
-                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self.slot_held[slot], self.slot_salt[slot] = list(prompt[:self._yielded[1]]), salt
                         if self.slot_live[slot] is None:
                             self.slot_live[slot] = {
                                 "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
@@ -2897,7 +2932,7 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
-                        self._coalesce(cancel, prompt)
+                        self._coalesce(cancel, prompt, salt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
@@ -2906,7 +2941,7 @@ class StrataEngine:
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
-                    self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    self.slot_held[slot], self.slot_salt[slot] = [], salt     # the admission overwrites what the slot held
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
@@ -3173,7 +3208,7 @@ class StrataEngine:
             agreed[b] = lo
         return agreed[b]
 
-    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
+    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, salt: int = 0) -> int:
         """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
         and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the
         last <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it
@@ -3181,7 +3216,7 @@ class StrataEngine:
         next turn too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to
         another slot and the request in that slot had overwritten the chat whose cache the next one needed)."""
         h = self.slot_held[b]
-        if not h:
+        if not h or slot_salt_of(self, b) != salt:     # another salt's tokens: the engine continues nothing from them
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)
@@ -3213,7 +3248,8 @@ class StrataEngine:
         i -= window[::-1].index(self.TURN_ID)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
-        if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
+        if not any(slot_salt_of(self, c) != salt or self._slot_agree(c, prompt, agreed) < i
+                   for c in range(self.batch) if c != b and self.slot_held[c]):
             return 0
         return i
 
@@ -3225,7 +3261,7 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, salt: int = 0) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -3234,7 +3270,7 @@ class StrataEngine:
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
                 sp = self.slot_prompt[b]
-                if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                if self.slot_busy[b] and slot_salt_of(self, b) == salt and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
                     return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
@@ -3251,7 +3287,7 @@ class StrataEngine:
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
         agreed = {}
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
+        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed, salt)
         best = max(free, key=held_prefix)
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
@@ -3517,6 +3553,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        self.check_cache_salt(sampling)
         if getattr(self, "dsv41_multi", 0) > 1:
             yield from self.generate_dsv41_multi(ids, max_new, sampling, cancel, embeddings)
             return
@@ -7812,6 +7849,15 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def validate_cache_salt(self, req: dict) -> None:
+        """A `cache_salt` of the wrong type, or one the loaded engine cannot honour, is a 400 before anything is sent."""
+        if not isinstance(req, dict) or req.get("cache_salt") is None:
+            return
+        check = getattr(self.engine, "check_cache_salt", None)
+        if check is None:
+            raise ValueError("cache_salt: this engine does not isolate its prompt cache")
+        check(req)
+
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
         if not isinstance(req, dict):
@@ -10691,6 +10737,7 @@ def make_handler(svc: Service):
                 if predict:
                     req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            svc.validate_cache_salt(req)                      # ... and a cache_salt nothing would honour
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -10947,6 +10994,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 svc.validate_loop_request(req)
+                svc.validate_cache_salt(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
@@ -11079,6 +11127,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            svc.validate_cache_salt(req)                      # ... and a cache_salt nothing would honour
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:

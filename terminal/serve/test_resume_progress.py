@@ -27,6 +27,7 @@ def _make_batched_engine(slots: int = 2) -> StrataEngine:
     e.slot_gs = 0
     e.slot_held = [[] for _ in range(slots)]
     e.slot_prompt = [[] for _ in range(slots)]
+    e.slot_salt = [0] * slots
     e.slot_used = [0.0] * slots
     e.slot_live = [None] * slots
     e.slot_q = [queue.Queue() for _ in range(slots)]
@@ -59,7 +60,7 @@ def _make_batched_engine(slots: int = 2) -> StrataEngine:
     e.drafter_in_slot_zero = lambda: False
     e.inkling_keep_chats = lambda: False
     e.pen_from_key = lambda orig, cur: ""
-    e._turn_in_slot = lambda prompt: False
+    e._turn_in_slot = lambda prompt, salt=0: False
     e._may_go_solo = lambda left, solo_again, embeddings: False
 
     def _send(line: str):

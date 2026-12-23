@@ -21,6 +21,7 @@ def _make_coalesce_engine(slots: int = 4) -> server.StrataEngine:
     e.slot_claims = set()
     e.slot_held = [[] for _ in range(slots)]
     e.slot_prompt = [[] for _ in range(slots)]
+    e.slot_salt = [0] * slots
     e.slot_live = [None] * slots
     e.slot_cv = threading.Condition()
     e.arrivals = collections.deque(maxlen=64)
@@ -28,7 +29,7 @@ def _make_coalesce_engine(slots: int = 4) -> server.StrataEngine:
     e.sent: list[str] = []
     e.TURN_ID = 151644
     e.BRANCH_BOUNDARY_MIN = 256
-    e.pick_slot = lambda prompt: next(
+    e.pick_slot = lambda prompt, salt=0: next(
         (i for i in range(e.batch) if not e.slot_busy[i] and i not in e.slot_claims),
         None,
     )

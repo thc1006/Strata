@@ -313,7 +313,7 @@ public:
         uint64_t serial = 0;
         std::filesystem::path file;
         uint64_t bytes = 0;
-        bool cvec = false;
+        ReuseKey cvec = false;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -426,7 +426,8 @@ public:
         }
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, ok ? written : 0);
-        if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+        // (a salted entry gets no index file: it serves this process only, and the next start deletes it)
+        if (ok && ns_.persistent() && e.cvec.salt == 0 && !meta_write(f, e, id)) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
             budget_.drop(written);
@@ -453,9 +454,9 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) {
+                                  ReuseKey cvec, uint64_t loop_key = 0) {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, ReuseKey cvec) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m = best_locked(prompt, images, cvec
@@ -550,9 +551,9 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        ReuseKey cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, ReuseKey cvec,
                                         const std::vector<ConversationCheckpoint>& checks = {}) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
@@ -667,10 +668,10 @@ private:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best_locked(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                         bool cvec, uint64_t loop_key = 0) const {
+                                         ReuseKey cvec, uint64_t loop_key = 0) const {
 #else
     ConversationCache::Match best_locked(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                         bool cvec) const {
+                                         ReuseKey cvec) const {
 #endif
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
@@ -701,7 +702,7 @@ private:
     }
     /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
     static bool same_live(const Entry& e, const std::vector<int32_t>& ids,
-                          const std::vector<ConversationImageKey>& imgs, bool cvec
+                          const std::vector<ConversationImageKey>& imgs, ReuseKey cvec
 #ifdef STRATA_WITH_LOOP
                           , uint64_t loop_key
 #endif
@@ -714,7 +715,7 @@ private:
     }
     /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
     static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
-                              const std::vector<ConversationImageKey>& imgs, bool cvec,
+                              const std::vector<ConversationImageKey>& imgs, ReuseKey cvec,
 #ifdef STRATA_WITH_LOOP
                               uint64_t loop_key,
 #endif
@@ -764,11 +765,11 @@ private:
 #endif
         put_pod(b, id.model); put_pod(b, id.config);
 #ifdef STRATA_WITH_LOOP
-        put_pod(b, (uint8_t) e.cvec);
+        put_pod(b, (uint8_t) e.cvec.cvec);
         if (e.loop_key != 0) put_pod(b, e.loop_key);
         put_pod(b, e.bytes);
 #else
-        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+        put_pod(b, (uint8_t) e.cvec.cvec); put_pod(b, e.bytes);
 #endif
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
@@ -924,10 +925,10 @@ private:
 template <class Token>
 std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
 #ifdef STRATA_WITH_LOOP
-                                                   const std::vector<ConversationImageKey>& images, bool cvec,
+                                                   const std::vector<ConversationImageKey>& images, ReuseKey cvec,
                                                    uint64_t loop_key = 0) {
 #else
-                                                   const std::vector<ConversationImageKey>& images, bool cvec) {
+                                                   const std::vector<ConversationImageKey>& images, ReuseKey cvec) {
 #endif
     std::pair<int64_t, bool> m{0, false};
 #ifdef STRATA_WITH_LOOP

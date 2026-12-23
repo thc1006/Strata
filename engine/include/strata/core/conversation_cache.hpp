@@ -1,9 +1,10 @@
 // CPU-only ownership and matching policy for --serve's parked conversations.
-// Token equality, image identity, and steering mode are all required for reuse.
+// Token equality, image identity, steering mode and the request's cache salt (reuse_key.hpp) are all required for reuse.
 #pragma once
 
 #include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/reuse_key.hpp"
 
 #include <algorithm>
 #include <array>
@@ -238,7 +239,7 @@ struct SavedConversation {
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
-    bool cvec = true;
+    ReuseKey cvec = true;
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
 #endif
@@ -477,10 +478,10 @@ public:
 
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, ReuseKey cvec,
                uint64_t loop_key = 0) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, ReuseKey cvec) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
@@ -506,10 +507,10 @@ public:
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, ReuseKey cvec,
                uint64_t loop_key = 0) const {
 #else
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, ReuseKey cvec) const {
 #endif
         for (const auto& e : entries_) {
 #ifdef STRATA_WITH_LOOP
@@ -695,7 +696,7 @@ public:
     /// STRATA_SUPERSEDE_DEBUG: one line per parked entry saying how it relates to the outgoing conversation (`ids`, `checkpoints`):
     /// live tokens, the common prefix with `ids`, its checkpoint sizes, whether each rule would drop it.  Changes nothing.
     std::string debug_supersede(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec) const {
         std::string out;
         char b[160];
         for (size_t i = 0; i < entries_.size(); ++i) {
@@ -714,7 +715,7 @@ public:
         return out;
     }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec,
 #ifdef STRATA_WITH_LOOP
                            std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
 #else
@@ -751,10 +752,10 @@ public:
     // given chain does not hold.  Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec,
                            uint64_t loop_key = 0) const {
 #else
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -787,10 +788,10 @@ public:
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec,
                                 uint64_t loop_key = 0) const {
 #else
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec) const {
 #endif
         size_t longest = 0;
         for (const auto& e : entries_) {
@@ -811,6 +812,9 @@ public:
         return longest;
     }
 
+#if defined(__GNUC__)
+    __attribute__((noinline))   // inlined into its caller, GCC 15 -O3 compiled the rollback below wrong (conversation_cache_publication_test)
+#endif
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
@@ -876,7 +880,7 @@ public:
 private:
     struct TakenHint {
         bool valid = false;
-        bool cvec = true;
+        ReuseKey cvec = true;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -1035,7 +1039,7 @@ private:
     }
 
     size_t drop_superseded_impl(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                const std::vector<ConversationCheckpoint>& checkpoints, ReuseKey cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
                                 , uint64_t loop_key = 0) {
