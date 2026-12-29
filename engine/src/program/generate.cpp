@@ -18965,6 +18965,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < conversations.size(); ++i) {
                     const strata::core::SavedConversation* img = conversations.find(conversations.serial_at(i));
                     if (img == nullptr || !conversations.wants((int64_t) img->live.ids.size())) continue;
+                    if (img->cvec.salt != 0) continue;   // a restart could not adopt it: the stop's time goes to the others
                     const uint64_t key = spill_key(*img);
                     if (spill_held_key(key) || spill_failed.count(key)) continue;   // present on SSD, or tried and failed/refused
                     if (!spill_ready(*img, why)) { spill_failed.insert(key); continue; }
@@ -19486,6 +19487,7 @@ int main(int argc, char** argv) {
             spill_live = [&](const char* why, std::optional<Clock::time_point> deadline) -> bool {
                 if (deadline && Clock::now() >= *deadline) return false;
                 if (!conversations.enabled() || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return false;
+                if (cvec_cached.salt != 0) return false;   // as above: nothing salted is written for a restart
 #ifdef STRATA_WITH_LOOP
                 const uint64_t key = spill_key_of(live, live_imgs, cvec_cached, loop_key_cached);
 #else
@@ -27946,8 +27948,10 @@ int main(int argc, char** argv) {
                         deep_imgs = &pre_imgs;
                     }
                 };
-                if (live_ok) consider(live, live_imgs);
-                for (const ConvCheckpoint& c : checks) consider(c.ids, c.imgs);
+                if (live_ok && cvec_cached == want_cvec) {   // another salt's or vector's state was never a candidate
+                    consider(live, live_imgs);
+                    for (const ConvCheckpoint& c : checks) consider(c.ids, c.imgs);
+                }
                 if (deep_imgs != nullptr) {
                     const std::vector<ImgKey> now = imgs_below(req_imgs, deep);
                     size_t k = 0;
@@ -28142,7 +28146,7 @@ int main(int argc, char** argv) {
                     }
                     std::vector<int32_t> held = std::move(sl.ids);
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
-                    const bool held_cvec = sl.cvec;
+                    const strata::core::ReuseKey held_cvec = sl.cvec;
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
@@ -30350,7 +30354,8 @@ int main(int argc, char** argv) {
                         const CoReq& c = *follower;
                         const BSlot& sl = bs[(size_t) c.slot];
                         strata::prefill::SuffixSlotCandidate cand;
-                        cand.usable = !sl.active && sl.cached && !sl.partial && !sl.tainted && !sl.co_pending && sl.cvec == want_cvec;
+                        cand.usable = !sl.active && sl.cached && !sl.partial && !sl.tainted && !sl.co_pending &&
+                                      sl.cvec == strata::core::ReuseKey(want_cvec.cvec, c.salt);
                         if (cand.usable) {
                             cand.live_ids = sl.ids.data();
                             cand.live_len = (int64_t) sl.ids.size();
@@ -30366,8 +30371,8 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        const auto pl = strata::prefill::suffix_batch_pick_prefix(
-                            c.ids.data(), (int64_t) c.ids.size(), cand, ids.data(), n, q, batch_mtp);
+                        const auto pl = strata::prefill::suffix_batch_pick_prefix(   // (the lead's prefix: of the same salt only)
+                            c.ids.data(), (int64_t) c.ids.size(), cand, c.salt == want_cvec.salt ? ids.data() : nullptr, n, q, batch_mtp);
                         plans.push_back(pl);
                         PSeg sg;
                         sg.tokens = c.ids.data() + pl.pos0;
@@ -30605,7 +30610,7 @@ int main(int argc, char** argv) {
                         sl.co_pending = true;
                         sl.co_until_window = co_windows + 256;
                         sl.co_until_time = Clock::now() + std::chrono::seconds(5);
-                        sl.cvec = want_cvec;
+                        sl.cvec = strata::core::ReuseKey(want_cvec.cvec, c->salt);
                         if (batch_mtp) slot_mtp[(size_t) c->slot]->set_prompt_len((int64_t) sl.ids.size());
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
@@ -31876,7 +31881,8 @@ int main(int argc, char** argv) {
                                 sl.max_new = c.max_new;
                                 sl.t0 = t_co2;
                                 sl.ids.assign(c.ids.begin(), c.ids.end());
-                                sl.cvec = cvec_cached;
+                                // (the others came as plain lines: they carry no salt)
+                                sl.cvec = i == 0 ? cvec_cached : strata::core::ReuseKey(cvec_cached.cvec);
                                 admitted_idx.push_back(i);
                             } else {
                                 if (slot_kv_elastic && !bs[(size_t) b].cached) shrink_slot_kv(b, slot_kv_init);
@@ -32116,7 +32122,8 @@ int main(int argc, char** argv) {
                         if (room <= 0) break;
                         if (req->ids.size() > 1) {
                             const auto plan = strata::prefill::suffix_batch_pick_prefix(
-                                req->ids.data(), (int64_t)req->ids.size(), {}, ids.data(), n, at, batch_mtp);
+                                req->ids.data(), (int64_t)req->ids.size(), {}, req->salt == want_cvec.salt ? ids.data() : nullptr,
+                                n, at, batch_mtp);
                             scratch_rows += resolved_policy.prefill.additional(o.prefill_chunk, scratch_rows,
                                                                      req->ids.size(),plan.pos0);
                         }
@@ -32309,7 +32316,7 @@ int main(int argc, char** argv) {
                                 sl.co_pending = true;
                                 sl.co_until_window = co_windows + 256;
                                 sl.co_until_time = Clock::now() + std::chrono::seconds(5);
-                                sl.cvec = want_cvec;
+                                sl.cvec = strata::core::ReuseKey(want_cvec.cvec, c->salt);
                                 std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                             }
                             std::fflush(stdout);

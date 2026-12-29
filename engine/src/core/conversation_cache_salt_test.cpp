@@ -115,6 +115,9 @@ int main() {
             check(s.best(next, {}, ReuseKey(true, 0xe5e)).tokens == 0, "a fourth finds nothing");
             check(s.drop_superseded(next, {}, B).size() == 1 && s.size() == 2 && s.best(next, {}, A).tokens == 6, "B's grown one drops B's only");
         }
+        size_t files = 0;   // A's went with the process: no later one could adopt it
+        for (const auto& f : fs::recursive_directory_iterator(root / "spill")) files += f.path().extension() == ".session";
+        check(files == 1, "only the file without a salt stays");
         {
             ConversationSpill s;
             check(s.open(root / "spill", cap, e, nullptr, &id, &adopted) && adopted == 1, "a restart keeps the one without a salt");

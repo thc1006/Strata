@@ -1602,6 +1602,7 @@ class StrataEngine:
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
         info = dict(self.info)
+        info.pop("cache_salt", None)             # the new process says this itself: the binary may be another one by now
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -1746,7 +1747,8 @@ class StrataEngine:
         silently is not an answer."""
         salt = self.cache_salt_id(sampling)
         if salt and not (getattr(self, "info", None) or {}).get("cache_salt"):
-            raise ValueError("cache_salt: this engine does not isolate its prompt cache (no INFO cache_salt=1)")
+            raise ValueError("cache_salt: this engine does not isolate its prompt cache (it needs \"parallel\": 2 or more "
+                             "on the main strata engine: no INFO cache_salt=1)")
         return salt
 
     @staticmethod
@@ -3248,8 +3250,8 @@ class StrataEngine:
         i -= window[::-1].index(self.TURN_ID)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
-        if not any(slot_salt_of(self, c) != salt or self._slot_agree(c, prompt, agreed) < i
-                   for c in range(self.batch) if c != b and self.slot_held[c]):
+        if not any(self._slot_agree(c, prompt, agreed) < i
+                   for c in range(self.batch) if c != b and self.slot_held[c] and slot_salt_of(self, c) == salt):
             return 0
         return i
 
@@ -5585,7 +5587,7 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
-        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self.recent_reasoning: collections.OrderedDict[tuple[int, str], list[tuple[str, str]]] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -6844,6 +6846,8 @@ class Service:
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
             return None
+        if "cache_salt" in req:                    # who shares a salt shares a cache: not for a page other users can read
+            req = {**req, "cache_salt": "(hidden)"}
         inp, inp_truncated = self._bounded_pretty_json(req)
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.model,
                   "started_at": time.time(), "state": "queued", "stream": bool(req.get("stream")),
@@ -7298,14 +7302,16 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, salted=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
-        prompt; with thinking, Service.run writes it once the thinking is over."""
+        prompt; with thinking, Service.run writes it once the thinking is over.  `salted`: the request whose
+        cache_salt the kept thinking is taken from, when `req` is not passed (a tool round)."""
+        salt = StrataEngine.cache_salt_id(req if salted is None else salted)
         with contextlib.ExitStack() as retained:
-            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained, salt)
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
+    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained, salt=0):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         if isinstance(self.vision, MuseVision):
@@ -7331,7 +7337,7 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
-        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False, salt=salt)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
         encoded_ids = ids
         thinking = thinking_enabled(kwargs)
@@ -7727,13 +7733,15 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
-    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
-        """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
-        key = self._answer_key(content, calls)
-        if key and not reasoning and thinking:
-            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
-        if not key or not reasoning:
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning, salt=0):
+        """A finished reply's thinking, kept by its cache_salt and answer for _restore_reasoning, with the decoded end of
+        its prompt."""
+        answer = self._answer_key(content, calls)
+        if answer and not reasoning and thinking:
+            print(f"[strata] reasoning not remembered: the reply ({len(answer)} chars) had no thinking", flush=True)
+        if not answer or not reasoning:
             return
+        key = (salt, answer)
         written = self.recent_reasoning.setdefault(key, [])
         written.append((self.tok.decode(ids[-160:]), reasoning))
         del written[:-32]
@@ -7743,29 +7751,34 @@ class Service:
         while len(self.recent_reasoning) > 4096:
             self.recent_reasoning.popitem(last=False)
 
-    def _restore_reasoning(self, messages, log=True):
+    def _restore_reasoning(self, messages, log=True, salt=0):
         """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
         thinking this server wrote for that answer.  The template keeps a turn's thinking (preserve_thinking), so
         without it the prompt left the conversation cache at that turn and the whole answer was read again (~800
-        tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote."""
+        tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote.  Only thinking written under
+        the request's own cache_salt (`salt`, 0 for none): the model can repeat what is in its prompt."""
         if not self.recent_reasoning:
             return
         for i, m in enumerate(messages):
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
-            key = self._answer_key(m.get("content"), m.get("tool_calls"))
+            answer = self._answer_key(m.get("content"), m.get("tool_calls"))
+            key = (salt, answer)
             r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
             if r:
                 m["reasoning_content"] = r
                 self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
-            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+            elif log and answer and m is messages[-2 if len(messages) > 1 else -1]:
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies
                 # have no thinking to restore)
-                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
-                n = len(os.path.commonprefix([best, key]))
-                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
-                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
-                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+                written = [a for s, a in self.recent_reasoning if s == salt]
+                if not written:
+                    continue
+                best = max(written, key=lambda a: len(os.path.commonprefix([a, answer])))
+                n = len(os.path.commonprefix([best, answer]))
+                print(f"[strata] reasoning not restored: the previous answer ({len(answer)} chars) matches none of the "
+                      f"last {len(written)}; nearest ({len(best)} chars) differs at char {n}: "
+                      f"sent {answer[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
 
     @staticmethod
     def _reasoning_for(written, before):
@@ -7841,7 +7854,8 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done" and not raw:
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
+                                             StrataEngine.cache_salt_id(sampling))
                 yield item
         finally:
             if counted:
@@ -8948,7 +8962,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel, salted=sampling)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -10581,6 +10595,7 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            svc.validate_cache_salt(req)                      # ... and a cache_salt nothing would honour (INFO: once loaded)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None

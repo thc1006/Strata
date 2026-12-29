@@ -11949,6 +11949,10 @@ int main(int argc, char **argv) try {
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
+                    if (image.cvec.salt != 0) {   // this engine has no cache_salt: it would continue these tokens for anyone
+                        refuse("a session saved under a cache_salt");
+                        continue;
+                    }
                     // (the reference form refused a layer split's image here; the drafter-pointer form does not, so say it)
                     if (!image.stage_images.empty()) {
                         refuse("a layer split's image restored as a single session");

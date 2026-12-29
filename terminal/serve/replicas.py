@@ -287,7 +287,8 @@ def cpu_sets(n: int, enabled: bool = True):
 
 class Router:
     """Which replica holds the start of a prompt: chained hashes of its 64-token blocks, each with the set of replicas
-    that served it (a bit mask)."""
+    that served it (a bit mask).  A chain starts from the request's cache_salt (0 for none), as its replica's cache
+    is only reused within one salt."""
 
     def __init__(self, n: int, cap: int = INDEX_MAX):
         self.n, self.cap = n, cap
@@ -295,19 +296,19 @@ class Router:
         self.lock = threading.Lock()
 
     @staticmethod
-    def chain(ids) -> list[int]:
-        out, h = [], 0
+    def chain(ids, salt: int = 0) -> list[int]:
+        out, h = [], salt
         for k in range(len(ids) // BLOCK):
             h = hash((h, tuple(ids[k * BLOCK:(k + 1) * BLOCK])))
             out.append(h)
         return out
 
-    def matched(self, ids) -> list[int]:
+    def matched(self, ids, salt: int = 0) -> list[int]:
         """Per replica: how many leading tokens of `ids` it holds (a multiple of BLOCK)."""
         got = [0] * self.n
         alive = (1 << self.n) - 1
         with self.lock:
-            for k, h in enumerate(self.chain(ids)):
+            for k, h in enumerate(self.chain(ids, salt)):
                 m = self.blocks.get(h, 0) & alive
                 if not m:
                     break
@@ -317,9 +318,9 @@ class Router:
                         got[r] = (k + 1) * BLOCK
         return got
 
-    def note(self, r: int, ids) -> None:
+    def note(self, r: int, ids, salt: int = 0) -> None:
         with self.lock:
-            for h in self.chain(ids):
+            for h in self.chain(ids, salt):
                 self.blocks[h] = self.blocks.pop(h, 0) | (1 << r)
             while len(self.blocks) > self.cap:
                 self.blocks.popitem(last=False)
@@ -334,6 +335,11 @@ class Router:
                     self.blocks[h] = m
                 else:
                     del self.blocks[h]
+
+
+def isolates(engine) -> bool:
+    """The engine keeps its prompt cache apart by cache_salt (INFO cache_salt=1: a --batch engine that says so)."""
+    return bool((getattr(engine, "info", None) or {}).get("cache_salt"))
 
 
 class ReplicaEngine:
@@ -369,6 +375,15 @@ class ReplicaEngine:
         if name in self.NOT_HERE or name.startswith("__"):
             raise AttributeError(name)
         return getattr(self.current, name)
+
+    def check_cache_salt(self, sampling) -> int:
+        """One running replica that isolates is enough: route() sends a salted request to such a one only."""
+        from serve.server import StrataEngine
+        salt = StrataEngine.cache_salt_id(sampling)
+        running = [e for e in self.engines if e.alive()]
+        if salt and running and not any(isolates(e) for e in running):
+            raise ValueError("cache_salt: this engine does not isolate its prompt cache (no INFO cache_salt=1)")
+        return salt
 
     def __setattr__(self, name, value):
         if name in self.PROPAGATE:
@@ -533,12 +548,15 @@ class ReplicaEngine:
             raise err
 
     # ---- routing
-    def route(self, ids) -> int:
+    def route(self, ids, salt: int = 0) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
-        got = self.router.matched(ids)
+        got = self.router.matched(ids, salt)
         with self.lock:
-            alive = [k for k, e in enumerate(self.engines) if e.alive()]
+            running = [k for k, e in enumerate(self.engines) if e.alive()]
+            alive = [k for k in running if not salt or isolates(self.engines[k])]
             if not alive:
+                if running:
+                    self.heal()      # (a stopped one may be the one that isolates)
                 return -1
             caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
             pf = [self.prefill_ewma[k] for k in alive]
@@ -565,7 +583,7 @@ class ReplicaEngine:
                     k = min(candidates, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
             self.inflight[k] += 1
             self.routed[k] += 1
-        if len(alive) < len(self.engines):
+        if len(running) < len(self.engines):
             self.heal()
         return k
 
@@ -629,8 +647,9 @@ class ReplicaEngine:
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
-        k = self.route(ids)
+        from serve.server import EngineDied, EngineNonFinite, StrataEngine
+        salt = StrataEngine.cache_salt_id(sampling)
+        k = self.route(ids, salt)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
@@ -649,7 +668,7 @@ class ReplicaEngine:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)
-            self.router.note(k, ids)
+            self.router.note(k, ids, salt)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
@@ -710,7 +729,7 @@ class ReplicaEngine:
                     if nonfinite:                       # #879: the engine dropped every cached conversation
                         self.router.forget(k)
                     elif produced:
-                        self.router.note(k, list(ids) + produced)
+                        self.router.note(k, list(ids) + produced, salt)
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process

@@ -597,15 +597,26 @@ public:
         spill_detail::unlock(h);
         return b;
     }
+    ~ConversationSpill() {
+        std::lock_guard<std::mutex> lk(mu_);
+        drop_salted_locked();
+    }
+
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
+        drop_salted_locked();
         entries_.clear();
         peers_.clear();
         ns_.close();
     }
 
 private:
+    // a salted entry has no index file (put()): no later process adopts it, so this one takes its file with it
+    void drop_salted_locked() {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (!entries_[i].peer && entries_[i].cvec.salt != 0) drop_locked(i);
+    }
     uint64_t disk_bytes_locked(bool peers = false) const {   // the session and index files of the own (or peer) entries
         uint64_t b = 0;
         for (const auto& e : entries_) {

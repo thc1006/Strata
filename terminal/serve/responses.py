@@ -559,13 +559,13 @@ def thread_title_events(req: dict, model: str):
 # its own).  `prompt_cache_key` is not used: it groups requests for caching, and Codex gives sub-agents and ephemeral
 # forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  Up to
 # _KEPT_PROMPT_TOOLS_MAX conversations (and _KEPT_PROMPT_TOOLS_MAX_BYTES total serialized JSON) are kept in a
-# thread-safe LRU keyed by (session_id, thread_id), so parallel Codex sessions (--parallel >= 2) do not evict each
-# other's compaction tools while memory stays strictly bounded and any unknown conversation renders as sent.  Lost
-# (a restart): the prompt is read again, as without it.
+# thread-safe LRU keyed by (session_id, thread_id) and the request's cache_salt, so parallel Codex sessions
+# (--parallel >= 2) do not evict each other's compaction tools while memory stays strictly bounded and any unknown
+# conversation renders as sent.  Lost (a restart): the prompt is read again, as without it.
 _KEPT_PROMPT_TOOLS_MAX = 64
 _KEPT_PROMPT_TOOLS_MAX_BYTES = 16 * 1024 * 1024
-_kept_prompt_tools = (None, None)                    # latest ((session_id, thread_id), its prompt's tools as JSON or None)
-_kept_prompt_tools_lru: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_kept_prompt_tools = (None, None)                    # latest (conversation key, its prompt's tools as JSON or None)
+_kept_prompt_tools_lru: OrderedDict[tuple, str | None] = OrderedDict()
 _kept_prompt_tools_bytes = 0
 _kept_prompt_tools_lock = threading.Lock()
 
@@ -584,7 +584,8 @@ def _reset_kept_prompt_tools():
 
 
 def _codex_turn(req: dict):
-    """-> (request_kind, (session_id, thread_id)) from Codex's turn metadata; the conversation is None without both."""
+    """-> (request_kind, (session_id, thread_id, cache_salt)) from Codex's turn metadata; the conversation is None without
+    both ids.  The salt keeps one salt's compaction from taking another's tools."""
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
@@ -594,7 +595,9 @@ def _codex_turn(req: dict):
     if not isinstance(turn, dict):
         return None, None
     conversation = (turn.get("session_id"), turn.get("thread_id"))
-    return turn.get("request_kind"), conversation if all(isinstance(x, str) and x for x in conversation) else None
+    if not all(isinstance(x, str) and x for x in conversation):
+        return turn.get("request_kind"), None
+    return turn.get("request_kind"), conversation + (req.get("cache_salt"),)
 
 
 def prompt_tools(req: dict, tools):
